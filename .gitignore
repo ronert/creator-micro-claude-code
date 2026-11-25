@@ -1,0 +1,5 @@
+# built locally by daemon/build.sh on first use
+daemon/cmicrod
+.DS_Store
+.claude-plugin/types/
+*.log

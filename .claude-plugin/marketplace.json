@@ -1,0 +1,6 @@
+{
+  "name": "creator-micro-claude-code",
+  "description": "Work Louder Creator Micro 2 / Codex Micro support for Claude Code",
+  "owner": { "name": "ronert" },
+  "plugins": [{ "name": "creator-micro", "source": "./" }]
+}

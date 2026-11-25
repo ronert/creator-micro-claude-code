@@ -1,0 +1,10 @@
+{
+  "name": "creator-micro",
+  "version": "1.0.1",
+  "description": "Work Louder Creator Micro 2 / Codex Micro for Claude Code: agent keys show each session's status, the dial sets effort, keys approve, reject, send and switch models.",
+  "author": { "name": "ronert" },
+  "homepage": "https://github.com/ronert/creator-micro-claude-code",
+  "repository": "https://github.com/ronert/creator-micro-claude-code",
+  "license": "MIT",
+  "keywords": ["work-louder", "creator-micro", "codex-micro", "macropad", "hid", "status-lights"]
+}
