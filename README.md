@@ -13,7 +13,7 @@ send, switch models and dictate.
 
 | Control | Action |
 | --- | --- |
-| 6 agent keys (the two keys between dial and joystick, then the row below) | Show the six newest Claude Code sessions: **blue breathing** working, **orange** waiting for you (permission, question, plan), **green** done and not looked at yet, **red** error, **white** idle (brighter for the session the dial acts on). Press one to open that session in the Claude app. |
+| 6 agent keys (the two keys between dial and joystick, then the row below) | Show six Claude Code sessions (those waiting or working first, then the most recently active; archived ones are left out): **blue breathing** working, **orange** waiting for you (permission, question, plan), **green** done and not looked at yet, **red** error, **white** idle (brighter for the session the dial acts on). Press one to open that session in the Claude app. |
 | Ring | Blue snake while a session works, orange pulse while one waits for you. |
 | Dial | Effort of the session the app shows: right for more, left for less (`low` → `max`). Keys 1–5 show the level while you turn. Click to show the current level. |
 | ✓ / ✕ (row 3, keys 2 and 3) | Allow or refuse the permission question of the session the app shows. If another session is asking (its key is orange), press its agent key first to open it; a press never answers a question you cannot see. With nothing pending, ✕ stops the running turn. |
@@ -32,7 +32,8 @@ flashes red.
   In a terminal the lights, dial, ✓ / ✕, ↵ and a short ⚡ press (`/model`) work;
   push to talk, Fn dictation, fast mode and opening a session from its agent
   key need the desktop app. A terminal session becomes the dial's target when
-  you press its agent key or type in it while no app window shows a session.
+  you press its agent key, or when you type in it while no app window shows a
+  session (and the app has not switched sessions in the last 10 minutes).
 - Xcode command line tools (`xcode-select --install`): the daemon is built from
   source with `swiftc` the first time a session starts (about 30 s).
 - A Creator Micro 2 on firmware 0.6 or later with the Codex layer active (Work

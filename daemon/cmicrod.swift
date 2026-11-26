@@ -423,7 +423,7 @@ final class FnBridge {
 // MARK: - ⚡: switch the model with the Claude app's own picker
 
 /// Clicks the model picker of Claude's front window and chooses the other
-/// model (Opus <-> Fable), so the app's own setting and label change, not just
+/// model (Opus <-> Sonnet by default, see config.models), so the app's own setting and label change, not just
 /// the session's. Only while Claude is the frontmost app; the pointer is put
 /// back. Calls `fallback` when anything is not as expected.
 final class AppModelSwitcher {
@@ -714,7 +714,7 @@ final class Hub {
     if !(k.hasPrefix("ENC_C") && act == 2) { log("key \(k) act \(act)") }
     else if Date().timeIntervalSince(lastTickLog) > 2 { lastTickLog = Date(); log("dial \(k)") }
     if k == "ACT10" || k == "ACT11" { ptt.key(k, act); return }
-    // ⚡ short: the app's own model picker (Opus <-> Fable), else /model.
+    // ⚡ short: the app's own model picker (config.models), else /model.
     // ⚡ held 0.6 s or more: the app's fast mode switch, as on the Codex Micro.
     if k == "ACT06" && act == 1 { fastKeyDown = Date(); return }
     if k == "ACT06" && act == 0 {
