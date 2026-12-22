@@ -21,13 +21,24 @@ type DeviceEvent = {
   models?: { id: string; label: string }[]
 }
 
-const VERSION = '1.0.1'
+const VERSION = '1.1.0'
 // Prompts that arrive without the person typing them.
 const AUTOMATED = new Set([
   'scheduled-trigger', 'task-notification', 'peer', 'peer-send-message', 'projects-relay',
   'coordinator', 'observer', 'observer-activity', 'plugin', 'channel', 'auto-continuation',
 ])
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+// Claude Projects: the app runs a thread's Remote Control session on this Mac.
+// Its project and thread ids are in the system prompt the app gives it and in
+// the envelopes of the messages it receives; the daemon opens the thread with
+// them when its agent key is pressed. A thread id begins with its project's.
+const PROJECT_LINK = /\/code\/project\/(chan_[A-Za-z0-9]+)\?thread=(cmsg_[A-Za-z0-9]+)/
+const PROJECT_NAME = /Project: "([^"\n]{1,80})" \(id: (chan_[A-Za-z0-9]+)\)/
+const WAKE_PROJECT = /<project id="(chan_[A-Za-z0-9]+)"/
+const WAKE_THREAD = /<thread ts="(cmsg_[A-Za-z0-9]+)"/
+// Prompts that can carry such an envelope (not what the person types).
+const ENVELOPED = new Set(['bridge', 'projects-relay', 'task-notification', 'unclassified'])
 
 // Command keys (physical names as the device reports them; see the README).
 // A string starting with "/" runs that slash command; the others are built in.
@@ -55,6 +66,7 @@ let polling = false
 let mainTurn: string | undefined
 let effortOverride: string | undefined
 let askToken = 0   // the newest permission question this session waits on
+let project: { id: string; thread?: string; name?: string } | undefined
 
 const wait = ($: $T, ms: number) => new Promise<void>(resolve => { $.clock.after(ms, () => resolve()) })
 
@@ -92,7 +104,7 @@ function report($: $T, extra: Record<string, unknown> = {}): void {
   if (sessionId === undefined) return
   void call($, 'POST', '/session', {
     id: sessionId, name: label, status, effort, v: VERSION, attached: viewers.size > 0,
-    host: hostSession, startedAt: activityAt ?? startedAt, ...extra,
+    host: hostSession, startedAt: activityAt ?? startedAt, project, ...extra,
   })
 }
 
@@ -210,6 +222,28 @@ async function handle($: $T, event: DeviceEvent): Promise<void> {
     if (status === 'unread' || status === 'error') status = 'idle'
     $.ui.toast(`Creator Micro: key ${(event.slot ?? 0) + 1} → this session`, { timeoutMs: 2000 })
   }
+}
+
+// Notes the Claude Projects thread this session works for, from a system
+// prompt section or an enveloped prompt, and tells the daemon when it changes.
+function noteProject($: $T, text: string, enveloped: boolean): void {
+  const link = PROJECT_LINK.exec(text)
+  const named = PROJECT_NAME.exec(text)
+  const id = link?.[1] ?? named?.[2] ?? (enveloped ? WAKE_PROJECT.exec(text)?.[1] : undefined)
+  if (id === undefined) return
+  const same = project?.id === id
+  const ofProject = (t: string | undefined) => (t !== undefined && t.startsWith(`cmsg_${id.slice(5)}`) ? t : undefined)
+  // The system prompt's link names the thread; an envelope's thread only fills a gap.
+  const linked = link !== null && link[1] === id ? ofProject(link[2]) : undefined
+  const wrapped = enveloped ? ofProject(WAKE_THREAD.exec(text)?.[1]) : undefined
+  const next = {
+    id,
+    thread: linked ?? (same ? project?.thread : undefined) ?? wrapped,
+    name: (named !== null && named[2] === id ? named[1] : undefined) ?? (same ? project?.name : undefined),
+  }
+  if (same && next.thread === project?.thread && next.name === project?.name) return
+  project = next
+  report($)
 }
 
 // The session id changes on /clear and /resume; follow it.
@@ -341,6 +375,9 @@ export const register: Register = on => {
     // not a scheduled task or another session): clear an unseen "done" and
     // make this the dial's target.
     const kind = (e as { origin?: { kind?: string } }).origin?.kind ?? 'none'
+    if (e.isMeta === true || ENVELOPED.has(kind)) {
+      try { noteProject($, e.text, true) } catch { /* not a project thread's */ }
+    }
     if (e.isMeta !== true && !AUTOMATED.has(kind)) {
       if (status === 'unread' || status === 'error') status = 'idle'
       report($, { active: true, origin: kind })
@@ -348,6 +385,20 @@ export const register: Register = on => {
       report($, { origin: kind })
     }
     return next(e)
+  })
+
+  // The system prompt of a project thread's session names its project and
+  // links its thread; read until both are known, and pass it on unchanged.
+  on('prompt.compose', async ($, e, next) => {
+    const composed = await next(e)
+    if (project?.thread === undefined || project?.name === undefined) {
+      try {
+        for (const section of composed.sections) noteProject($, section.text, false)
+      } catch {
+        // not a project thread's
+      }
+    }
+    return composed
   })
 
   on('turn.start', async ($, e, next) => {

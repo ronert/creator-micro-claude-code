@@ -44,6 +44,9 @@ struct Config {
   /// How the app labels its model picker and its fast mode switch (English, German).
   var pickerPrefixes = ["Model:", "Modell:"]
   var fastModeLabels = ["fast mode", "schnellmodus"]
+  /// A Claude Projects thread's session on this Mac: its agent key opens the
+  /// thread in the app (false: the app's local view of the session).
+  var openProjectThreads = true
 
   static func load() -> Config {
     var c = Config()
@@ -67,6 +70,7 @@ struct Config {
     }
     if let v = o["pickerPrefixes"] as? [String], !v.isEmpty { c.pickerPrefixes = v }
     if let v = o["fastModeLabels"] as? [String], !v.isEmpty { c.fastModeLabels = v.map { $0.lowercased() } }
+    if let v = o["openProjectThreads"] as? Bool { c.openProjectThreads = v }
     return c
   }
 }
@@ -557,7 +561,13 @@ final class AppModelSwitcher {
 
 /// The desktop app keeps one JSON record per session with its title, the
 /// activity its sidebar sorts by and whether it is archived. Read when changed.
-struct AppSession { let local: String; let title: String; let activity: Date; let archived: Bool }
+/// `projectChild`: a session the app started on this Mac for a Claude Projects
+/// thread (Remote Control), as its `remoteControlSpawn` says.
+struct AppSession { let local: String; let title: String; let activity: Date; let archived: Bool; let projectChild: Bool }
+
+/// The title the app gives a project thread's session until it names it; not
+/// a name worth showing.
+let placeholderTitles: Set<String> = ["Local session (from a project)"]
 
 final class AppSessions {
   private let root = home + "/Library/Application Support/Claude/claude-code-sessions"
@@ -578,11 +588,14 @@ final class AppSessions {
       guard let d = fm.contents(atPath: path),
             let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
             let local = o["sessionId"] as? String else { continue }
+      let title = o["title"] as? String ?? ""
+      let spawn = o["remoteControlSpawn"] as? [String: Any]
       let rec = AppSession(
         local: local,
-        title: o["title"] as? String ?? "",
+        title: placeholderTitles.contains(title) ? "" : title,
         activity: Date(timeIntervalSince1970: ((o["lastActivityAt"] as? Double) ?? 0) / 1000),
-        archived: o["isArchived"] as? Bool ?? false)
+        archived: o["isArchived"] as? Bool ?? false,
+        projectChild: spawn?["projectThreadChild"] as? Bool ?? false)
       for key in ["cliSessionId", "lastAssistantCliSessionId"] {
         if let cli = o[key] as? String { byCli[cli] = rec }
       }
@@ -598,6 +611,9 @@ let effortColors: [Int] = [0x00FF4C, 0xFFD000, 0xFF6D00, 0xFF0033, 0xC000FF]
 
 // Lighting effect codes: 0 off, 1 solid, 2 snake, 3 rainbow, 4 breath, 5 gradient, 6 shallow breath
 struct Light: Equatable { var c = 0, b = 0.0, e = 0, s = 0.0 }
+
+/// A Claude Projects thread: project id (chan_…), thread id (cmsg_…), project name.
+struct ProjectRef: Equatable { let id: String; let thread: String?; let name: String? }
 
 final class Session {
   let id: String
@@ -615,6 +631,8 @@ final class Session {
   var decisionWaiter: Conn?        // a PermissionRequest hook waiting for ✓ / ✕
   var version = "?"
   var host: String?                    // the app's id, for claude:// links
+  var projectChild = false             // runs on this Mac for a Claude Projects thread
+  var project: ProjectRef?             // that thread, as the session's mod found it
   var lastActivity = Date.distantPast  // start, turns, prompts, views: what "newest" means
   var lastViewed = Date.distantPast
   init(id: String, name: String) { self.id = id; self.name = name }
@@ -753,7 +771,11 @@ final class Hub {
       selectedId = s.id
       s.lastActive = Date()
       s.lastViewed = Date()
-      if let h = s.host { openInApp(h) }
+      if s.projectChild, config.openProjectThreads, let p = s.project, let t = p.thread {
+        openLink("claude://claude.ai/code/project/\(p.id)?thread=\(t)")
+      } else if let h = s.host {
+        openInApp(h)
+      }
       if s.status == "unread" || s.status == "error" { s.status = "idle" }
       push(s, ["type": "select", "slot": slot])
       showEffort(s)
@@ -824,10 +846,15 @@ final class Hub {
 
   /// Shows the session in the Claude app, as clicking it in the sidebar does.
   func openInApp(_ host: String) {
+    openLink("claude://claude.ai/epitaxy/\(host)")
+  }
+
+  /// Opens a claude:// link in the Claude app.
+  func openLink(_ link: String) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-    p.arguments = ["claude://claude.ai/epitaxy/\(host)"]
-    do { try p.run() } catch { log("open \(host) failed: \(error)") }
+    p.arguments = [link]
+    do { try p.run() } catch { log("open \(link) failed: \(error)") }
   }
 
   var ringFlash: (color: Int, until: Date)?
@@ -932,14 +959,28 @@ final class Hub {
   }
 
   func assignSlots() {
-    // Waiting and working sessions first, then the newest of the rest.
+    for s in sessions.values {
+      if let a = app.byCli[s.id] {
+        if a.projectChild { s.projectChild = true }
+        if !a.title.isEmpty { s.name = a.title }
+        s.host = s.host ?? a.local
+      }
+      if s.projectChild {
+        if app.byCli[s.id]?.title.isEmpty ?? true, let n = s.project?.name { s.name = "\(n) (project thread)" }
+        // The thread in Claude Projects says what needs the person; its
+        // session finishing a turn on this Mac is not news to light green.
+        if s.status == "unread" { s.status = "idle" }
+      }
+    }
+    // Waiting and working sessions first, then the newest of the rest; an idle
+    // project thread's session only after every other idle session.
     func busy(_ s: Session) -> Int { s.status == "awaiting" ? 2 : s.status == "working" ? 1 : 0 }
+    func own(_ s: Session) -> Int { s.projectChild && busy(s) == 0 ? 0 : 1 }
     let ranked = sessions.values
       .filter { app.byCli[$0.id]?.archived != true }
-      .sorted { (busy($0), activity($0)) > (busy($1), activity($1)) }
+      .sorted { (busy($0), own($0), activity($0)) > (busy($1), own($1), activity($1)) }
     let keep = Set(ranked.prefix(6).map { $0.id })
     for s in sessions.values where s.slot != nil && !keep.contains(s.id) { s.slot = nil }
-    for s in sessions.values { if let a = app.byCli[s.id] { if !a.title.isEmpty { s.name = a.title }; s.host = s.host ?? a.local } }
     let used = Set(sessions.values.compactMap { $0.slot })
     var free = (0..<6).filter { !used.contains($0) }
     for s in ranked where keep.contains(s.id) && s.slot == nil {
@@ -961,6 +1002,13 @@ final class Hub {
     if let n = b["name"] as? String, app.byCli[id] == nil { s.name = n }
     if let v = b["v"] as? String { s.version = v }
     if let h = b["host"] as? String, h.hasPrefix("local_") { s.host = h }
+    if let p = b["project"] as? [String: Any], let pid = p["id"] as? String, pid.hasPrefix("chan_") {
+      let thread = (p["thread"] as? String).flatMap { $0.hasPrefix("cmsg_") ? $0 : nil }
+      let ref = ProjectRef(id: pid, thread: thread, name: p["name"] as? String)
+      if ref != s.project { log("session \(id.prefix(8)) is project thread \(pid) \(thread ?? "?")") }
+      s.project = ref
+      s.projectChild = true
+    }
     if let ms = b["startedAt"] as? Double {
       let started = Date(timeIntervalSince1970: ms / 1000)
       if started > s.lastActivity { s.lastActivity = started }
@@ -1081,6 +1129,8 @@ final class Hub {
          "polling": $0.waiter != nil, "v": $0.version, "host": nn($0.host),
          "activityAgo": activity($0) == .distantPast ? -1 : Int(Date().timeIntervalSince(activity($0))),
          "archived": app.byCli[$0.id]?.archived ?? false,
+         "projectChild": $0.projectChild,
+         "project": nn($0.project.map { ["id": $0.id, "thread": nn($0.thread), "name": nn($0.name)] as [String: Any] }),
          "viewedAgo": $0.lastViewed == .distantPast ? -1 : Int(Date().timeIntervalSince($0.lastViewed))] as [String: Any]
       },
     ]

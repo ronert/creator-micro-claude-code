@@ -26,6 +26,19 @@ The dial and command keys act on the session the Claude app shows. If the app
 shows a session that runs without this plugin, they do nothing and the ring
 flashes red.
 
+### Claude Projects threads
+
+When a thread in Claude Projects works on your Mac (Remote Control), the Claude
+app runs a Claude Code session here, and the plugin runs in it like in any
+other session. Such a session is treated a little differently:
+
+- Its key turns blue while it works and orange while it waits for you, but
+  not green when a turn ends: the thread in Claude Projects tells you what
+  needs you, and its Mac session finishing a turn is not news.
+- While idle it gets a key only after all your other idle sessions.
+- Pressing its key opens the thread in the Claude app. The dial, ✓ and ✕
+  then act on that session, so ✓ / ✕ answer its permission question.
+
 ## Requirements
 
 - macOS with the Claude desktop app (Code tab) or Claude Code in a terminal.
@@ -119,6 +132,7 @@ daemon reads it when it starts, so stop it after a change (see below).
 | `brightness` | `1` | Scales every light (0.05–1). |
 | `reassert` | `true` | Re-apply the lights when another app writes them. |
 | `idleExitMinutes` | `20` | The daemon exits this long after the last session ended. |
+| `openProjectThreads` | `true` | The key of a Claude Projects thread's session opens the thread; `false` opens the app's local view of the session instead. |
 
 ### Remapping keys
 
