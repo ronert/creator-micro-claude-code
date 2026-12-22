@@ -20,6 +20,8 @@ send, switch models and dictate.
 | ↵ (row 4, right) | Send what is in the prompt box. |
 | ⚡ (row 3, left) | Short press: switch the session between two models (Opus ↔ Sonnet by default). Hold for 0.6 s: fast mode on or off. Both click the Claude app's own model picker while Claude is in front; elsewhere a short press runs `/model` and a long press does nothing. |
 | Wide mic key (row 4, left) | Push to talk: holds your Claude dictation shortcut while held (off until configured). |
+| Projects key (row 3, right) | Opens the current Claude Projects project in the app: the one the device opened last, else that of the session the app shows, else the newest project thread's. |
+| Joystick | Left / right: the session on the previous / next lit agent key, as if you pressed it. Up / down: the previous / next Claude Projects project, in name order. |
 | Fn on the Mac keyboard (optional) | Hold Fn alone to dictate, the same way. |
 
 The dial and command keys act on the session the Claude app shows. If the app
@@ -38,6 +40,13 @@ other session. Such a session is treated a little differently:
 - While idle it gets a key only after all your other idle sessions.
 - Pressing its key opens the thread in the Claude app. The dial, ✓ and ✕
   then act on that session, so ✓ / ✕ answer its permission question.
+
+The daemon remembers each project such a session worked for in
+`~/Library/Application Support/CreatorMicro/projects.json`
+(`[{"id": "chan_…", "name": "…"}]`); the projects key and the joystick's up and
+down switch between those. A project reached only from the cloud, never from
+this Mac, is not in the list; add it there by hand if you like (the id is in
+the project's URL).
 
 ## Requirements
 
@@ -133,15 +142,17 @@ daemon reads it when it starts, so stop it after a change (see below).
 | `reassert` | `true` | Re-apply the lights when another app writes them. |
 | `idleExitMinutes` | `20` | The daemon exits this long after the last session ended. |
 | `openProjectThreads` | `true` | The key of a Claude Projects thread's session opens the thread; `false` opens the app's local view of the session instead. |
+| `projectKey` | `true` | ACT09 is the projects key; `false` hands it to the session like the other command keys (see Remapping keys). |
+| `joystick` | the four directions | Which device key name does what: `"left"`, `"right"`, `"up"`, `"down"` or `"off"`, e.g. `{"JOY_UP": "off"}`. |
 
 ### Remapping keys
 
 `KEY_ACTIONS` in `hooks/register.ts` maps the command keys ACT07 ✓, ACT08 ✕,
-ACT09 (row 3, right; unused by default) and ACT12 ↵ to `approve`, `reject`,
+ACT09 (row 3, right; the projects key unless `projectKey` is `false`) and ACT12 ↵ to `approve`, `reject`,
 `interrupt`, `submit` or a slash command such as `"/compact"`. The daemon log
 shows each key's name when you press it ("key ACT09 act 1"). Fixed in the
 daemon: ⚡ (ACT06), the mic key (ACT10/ACT11), the agent keys (AG00–AG05), the
-dial (ENC_CW/ENC_CC) and ✓/✕ while a permission question is shown. A plugin
+dial (ENC_CW/ENC_CC), the joystick and ✓/✕ while a permission question is shown. A plugin
 update replaces the file, so keep your changes in a fork.
 
 ## How it works

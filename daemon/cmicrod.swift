@@ -47,6 +47,12 @@ struct Config {
   /// A Claude Projects thread's session on this Mac: its agent key opens the
   /// thread in the app (false: the app's local view of the session).
   var openProjectThreads = true
+  /// ACT09 (row 3, right) opens the current Claude Projects project; false
+  /// hands it to the session like the other command keys (KEY_ACTIONS).
+  var projectKey = true
+  /// The joystick: device key name -> "left", "right" (previous / next agent
+  /// key's session), "up", "down" (previous / next project) or "off".
+  var joystick: [String: String] = joystickDefaults
 
   static func load() -> Config {
     var c = Config()
@@ -71,9 +77,14 @@ struct Config {
     if let v = o["pickerPrefixes"] as? [String], !v.isEmpty { c.pickerPrefixes = v }
     if let v = o["fastModeLabels"] as? [String], !v.isEmpty { c.fastModeLabels = v.map { $0.lowercased() } }
     if let v = o["openProjectThreads"] as? Bool { c.openProjectThreads = v }
+    if let v = o["projectKey"] as? Bool { c.projectKey = v }
+    if let v = o["joystick"] as? [String: String] { c.joystick.merge(v) { _, new in new } }
     return c
   }
 }
+
+/// The key names the firmware reports for the joystick's four directions.
+let joystickDefaults: [String: String] = [:]
 
 let config = Config.load()
 
@@ -615,6 +626,39 @@ struct Light: Equatable { var c = 0, b = 0.0, e = 0, s = 0.0 }
 /// A Claude Projects thread: project id (chan_…), thread id (cmsg_…), project name.
 struct ProjectRef: Equatable { let id: String; let thread: String?; let name: String? }
 
+/// The Claude Projects projects this Mac has worked for, learnt from project
+/// threads' sessions and kept in projects.json, so the joystick can switch
+/// between them: [{"id": "chan_…", "name": "…"}].
+final class KnownProjects {
+  private let path = supportDir + "/projects.json"
+  private(set) var byId: [String: String] = [:]   // id -> name
+  struct Entry { let id: String; let name: String }
+
+  init() {
+    guard let d = FileManager.default.contents(atPath: path),
+          let a = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return }
+    for o in a {
+      if let id = o["id"] as? String, id.hasPrefix("chan_") { byId[id] = o["name"] as? String ?? id }
+    }
+  }
+
+  func ordered() -> [Entry] {
+    byId.map { Entry(id: $0.key, name: $0.value) }
+      .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+  }
+
+  func learn(_ id: String, _ name: String?) {
+    let n = name ?? byId[id] ?? id
+    guard byId[id] != n else { return }
+    byId[id] = n
+    log("project \(id) known as \(n)")
+    let a = ordered().map { ["id": $0.id, "name": $0.name] }
+    if let d = try? JSONSerialization.data(withJSONObject: a, options: [.prettyPrinted, .sortedKeys]) {
+      try? d.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+  }
+}
+
 final class Session {
   let id: String
   var name: String
@@ -662,6 +706,8 @@ final class Hub {
   var lastClientEvent: Date?          // an app client attached or detached
   var demoUntil = Date.distantPast
   let startedAt = Date()
+  let projects = KnownProjects()
+  var currentProject: String?          // the project the device opened last
   var deviceInfo: [String: Any] = [:]
 
   init() {
@@ -767,18 +813,25 @@ final class Hub {
     }
     if k.hasPrefix("AG0") && act != 1 { return }   // agent key released
     if k.count == 4, k.hasPrefix("AG0"), let slot = Int(k.suffix(1)), (0..<6).contains(slot), act == 1 {
-      guard let s = sessions.values.first(where: { $0.slot == slot }) else { return }
-      selectedId = s.id
-      s.lastActive = Date()
-      s.lastViewed = Date()
-      if s.projectChild, config.openProjectThreads, let p = s.project, let t = p.thread {
-        openLink("claude://claude.ai/code/project/\(p.id)?thread=\(t)")
-      } else if let h = s.host {
-        openInApp(h)
+      selectSlot(slot)
+      return
+    }
+    // ACT09: the current project in Claude Projects.
+    if k == "ACT09" && config.projectKey {
+      if act == 1 {
+        if let id = currentProjectId() { openProject(id) } else { flashNoTarget() }
       }
-      if s.status == "unread" || s.status == "error" { s.status = "idle" }
-      push(s, ["type": "select", "slot": slot])
-      showEffort(s)
+      return
+    }
+    if let dir = config.joystick[k] {
+      guard act == 1 else { return }
+      switch dir {
+      case "left": stepSession(-1)
+      case "right": stepSession(1)
+      case "up": stepProject(-1)
+      case "down": stepProject(1)
+      default: break
+      }
       return
     }
     if (k == "ACT07" || k == "ACT08") && act == 1 {
@@ -855,6 +908,58 @@ final class Hub {
     p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     p.arguments = [link]
     do { try p.run() } catch { log("open \(link) failed: \(error)") }
+  }
+
+  /// What an agent key does: that session becomes the dial's and ✓ / ✕'s
+  /// target and the app shows it (a project thread's session: its thread).
+  func selectSlot(_ slot: Int) {
+    guard let s = sessions.values.first(where: { $0.slot == slot }) else { return }
+    selectedId = s.id
+    s.lastActive = Date()
+    s.lastViewed = Date()
+    if s.projectChild, config.openProjectThreads, let p = s.project, let t = p.thread {
+      currentProject = p.id
+      openLink("claude://claude.ai/code/project/\(p.id)?thread=\(t)")
+    } else if let h = s.host {
+      openInApp(h)
+    }
+    if s.status == "unread" || s.status == "error" { s.status = "idle" }
+    push(s, ["type": "select", "slot": slot])
+    showEffort(s)
+  }
+
+  /// Joystick left / right: the session on the previous / next lit agent key.
+  func stepSession(_ d: Int) {
+    let lit = sessions.values.compactMap { $0.slot }.sorted()
+    guard !lit.isEmpty else { flashNoTarget(); return }
+    let shown = target()?.slot
+    let i = shown.flatMap { lit.firstIndex(of: $0) }
+    let next = i.map { (($0 + d) % lit.count + lit.count) % lit.count } ?? (d > 0 ? 0 : lit.count - 1)
+    selectSlot(lit[next])
+  }
+
+  /// The project the device acts on: the one it opened last, else that of
+  /// the session the app shows, else that of the newest project thread.
+  func currentProjectId() -> String? {
+    if let c = currentProject { return c }
+    if let p = target()?.project { return p.id }
+    let newest = sessions.values.filter { $0.project != nil }.max { activity($0) < activity($1) }
+    return newest?.project?.id ?? projects.ordered().first?.id
+  }
+
+  func openProject(_ id: String) {
+    currentProject = id
+    log("open project \(id) (\(projects.byId[id] ?? "?"))")
+    openLink("claude://claude.ai/code/project/\(id)")
+  }
+
+  /// Joystick up / down: the previous / next project, in name order.
+  func stepProject(_ d: Int) {
+    let list = projects.ordered()
+    guard !list.isEmpty else { flashNoTarget(); return }
+    let i = currentProjectId().flatMap { id in list.firstIndex { $0.id == id } }
+    let next = i.map { (($0 + d) % list.count + list.count) % list.count } ?? (d > 0 ? 0 : list.count - 1)
+    openProject(list[next].id)
   }
 
   var ringFlash: (color: Int, until: Date)?
@@ -1008,6 +1113,7 @@ final class Hub {
       if ref != s.project { log("session \(id.prefix(8)) is project thread \(pid) \(thread ?? "?")") }
       s.project = ref
       s.projectChild = true
+      projects.learn(pid, ref.name)
     }
     if let ms = b["startedAt"] as? Double {
       let started = Date(timeIntervalSince1970: ms / 1000)
@@ -1122,6 +1228,9 @@ final class Hub {
       "device": device.state.rawValue,
       "deviceStatus": deviceInfo,
       "selected": nn(selectedId),
+      "currentProject": nn(currentProject),
+      "projects": projects.ordered().map { ["id": $0.id, "name": $0.name] },
+      "joystick": config.joystick,
       "target": nn(target()?.id),
       "sessions": sessions.values.sorted { ($0.slot ?? 9) < ($1.slot ?? 9) }.map {
         ["id": $0.id, "name": $0.name, "status": $0.status, "effort": nn($0.effort),

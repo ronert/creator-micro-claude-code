@@ -21,7 +21,7 @@ type DeviceEvent = {
   models?: { id: string; label: string }[]
 }
 
-const VERSION = '1.1.0'
+const VERSION = '1.2.0'
 // Prompts that arrive without the person typing them.
 const AUTOMATED = new Set([
   'scheduled-trigger', 'task-notification', 'peer', 'peer-send-message', 'projects-relay',
@@ -30,15 +30,13 @@ const AUTOMATED = new Set([
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
 
 // Claude Projects: the app runs a thread's Remote Control session on this Mac.
-// Its project and thread ids are in the system prompt the app gives it and in
-// the envelopes of the messages it receives; the daemon opens the thread with
-// them when its agent key is pressed. A thread id begins with its project's.
+// The system prompt the app gives it names the project and links the thread
+// (a thread id begins with its project's); the daemon opens the thread when
+// its agent key is pressed and switches between projects. The prompt is read
+// from the transcript's prompt snapshot, as JSON text (quotes escaped).
 const PROJECT_LINK = /\/code\/project\/(chan_[A-Za-z0-9]+)\?thread=(cmsg_[A-Za-z0-9]+)/
-const PROJECT_NAME = /Project: "([^"\n]{1,80})" \(id: (chan_[A-Za-z0-9]+)\)/
-const WAKE_PROJECT = /<project id="(chan_[A-Za-z0-9]+)"/
-const WAKE_THREAD = /<thread ts="(cmsg_[A-Za-z0-9]+)"/
-// Prompts that can carry such an envelope (not what the person types).
-const ENVELOPED = new Set(['bridge', 'projects-relay', 'task-notification', 'unclassified'])
+const PROJECT_NAME = /Project: \\?"([^"\\\n]{1,80})\\?" \(id: `?(chan_[A-Za-z0-9]+)`?\)/
+const SNAPSHOT = 'prompt_snapshot'
 
 // Command keys (physical names as the device reports them; see the README).
 // A string starting with "/" runs that slash command; the others are built in.
@@ -67,6 +65,7 @@ let mainTurn: string | undefined
 let effortOverride: string | undefined
 let askToken = 0   // the newest permission question this session waits on
 let project: { id: string; thread?: string; name?: string } | undefined
+let projectScans = 0
 
 const wait = ($: $T, ms: number) => new Promise<void>(resolve => { $.clock.after(ms, () => resolve()) })
 
@@ -224,26 +223,45 @@ async function handle($: $T, event: DeviceEvent): Promise<void> {
   }
 }
 
-// Notes the Claude Projects thread this session works for, from a system
-// prompt section or an enveloped prompt, and tells the daemon when it changes.
-function noteProject($: $T, text: string, enveloped: boolean): void {
+// Notes the Claude Projects thread this session works for, from its system
+// prompt, and tells the daemon when it changes.
+function noteProject($: $T, text: string): void {
   const link = PROJECT_LINK.exec(text)
   const named = PROJECT_NAME.exec(text)
-  const id = link?.[1] ?? named?.[2] ?? (enveloped ? WAKE_PROJECT.exec(text)?.[1] : undefined)
+  const id = link?.[1] ?? named?.[2]
   if (id === undefined) return
   const same = project?.id === id
-  const ofProject = (t: string | undefined) => (t !== undefined && t.startsWith(`cmsg_${id.slice(5)}`) ? t : undefined)
-  // The system prompt's link names the thread; an envelope's thread only fills a gap.
-  const linked = link !== null && link[1] === id ? ofProject(link[2]) : undefined
-  const wrapped = enveloped ? ofProject(WAKE_THREAD.exec(text)?.[1]) : undefined
+  const linked = link !== null && link[1] === id && link[2]!.startsWith(`cmsg_${id.slice(5)}`) ? link[2] : undefined
   const next = {
     id,
-    thread: linked ?? (same ? project?.thread : undefined) ?? wrapped,
+    thread: linked ?? (same ? project?.thread : undefined),
     name: (named !== null && named[2] === id ? named[1] : undefined) ?? (same ? project?.name : undefined),
   }
   if (same && next.thread === project?.thread && next.name === project?.name) return
   project = next
   report($)
+}
+
+const projectKnown = () => project?.thread !== undefined && project?.name !== undefined
+
+// The transcript keeps the system prompt the session was given as a prompt
+// snapshot near its start: read its first 4 MiB a few times (at start and
+// after the first turns) until the project is known. Never awaited by a turn.
+async function scanTranscript($: $T): Promise<void> {
+  if (projectKnown() || projectScans >= 4) return
+  projectScans++
+  try {
+    const path = (await $.session.info()).transcriptPath
+    if (path.length === 0) return
+    const text = await $.fs.read(path, { as: 'text', length: 4 * 1024 * 1024 })
+    for (const line of text.split('\n')) {
+      if (!line.includes(SNAPSHOT)) continue
+      noteProject($, line)
+      if (projectKnown()) return
+    }
+  } catch {
+    // no transcript yet, or not readable: try again after a turn
+  }
 }
 
 // The session id changes on /clear and /resume; follow it.
@@ -322,6 +340,7 @@ export const register: Register = on => {
       void (async () => {
         if (!(await ensureDaemon($))) $.ui.log('creator-micro: daemon did not start', { to: 'debug' })
         report($, onScreen ? { viewed: 'provisional' } : {})
+        void scanTranscript($)
         $.clock.every(15_000, () => report($, { heartbeat: true }))
         await pollLoop($)
       })()
@@ -375,9 +394,6 @@ export const register: Register = on => {
     // not a scheduled task or another session): clear an unseen "done" and
     // make this the dial's target.
     const kind = (e as { origin?: { kind?: string } }).origin?.kind ?? 'none'
-    if (e.isMeta === true || ENVELOPED.has(kind)) {
-      try { noteProject($, e.text, true) } catch { /* not a project thread's */ }
-    }
     if (e.isMeta !== true && !AUTOMATED.has(kind)) {
       if (status === 'unread' || status === 'error') status = 'idle'
       report($, { active: true, origin: kind })
@@ -391,9 +407,9 @@ export const register: Register = on => {
   // links its thread; read until both are known, and pass it on unchanged.
   on('prompt.compose', async ($, e, next) => {
     const composed = await next(e)
-    if (project?.thread === undefined || project?.name === undefined) {
+    if (!projectKnown()) {
       try {
-        for (const section of composed.sections) noteProject($, section.text, false)
+        for (const section of composed.sections) noteProject($, section.text)
       } catch {
         // not a project thread's
       }
@@ -437,6 +453,7 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       mainTurn = undefined
       setStatus($, e.reason === 'answer' ? 'unread' : e.reason === 'aborted' ? 'idle' : 'error')
+      void scanTranscript($)
     }
     return next(e)
   })
