@@ -21,13 +21,23 @@ type DeviceEvent = {
   models?: { id: string; label: string }[]
 }
 
-const VERSION = '1.0.1'
+const VERSION = '1.3.0'
 // Prompts that arrive without the person typing them.
 const AUTOMATED = new Set([
   'scheduled-trigger', 'task-notification', 'peer', 'peer-send-message', 'projects-relay',
   'coordinator', 'observer', 'observer-activity', 'plugin', 'channel', 'auto-continuation',
 ])
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max']
+
+// Claude Projects: the app runs a thread's Remote Control session on this Mac.
+// The system prompt the app gives it names the project and links the thread
+// (a thread id begins with its project's); the daemon opens the thread when
+// its agent key is pressed and switches between projects. The prompt is read
+// from the transcript's prompt snapshot (a JSON line of its own), once the
+// daemon says the session is a project thread's or the project relays to it.
+const PROJECT_LINK = /\/code\/project\/(chan_[A-Za-z0-9]+)\?thread=(cmsg_[A-Za-z0-9]+)/
+const PROJECT_NAME = /Project: \\?"([^"\\\n]{1,80})\\?" \(id: `?(chan_[A-Za-z0-9]+)`?\)/
+const SNAPSHOT = '"prompt_snapshot"'
 
 // Command keys (physical names as the device reports them; see the README).
 // A string starting with "/" runs that slash command; the others are built in.
@@ -55,6 +65,9 @@ let polling = false
 let mainTurn: string | undefined
 let effortOverride: string | undefined
 let askToken = 0   // the newest permission question this session waits on
+let project: { id: string; thread?: string; name?: string } | undefined
+let projectWanted = false   // a project thread's session: read until the project is known
+let projectScans = 0
 
 const wait = ($: $T, ms: number) => new Promise<void>(resolve => { $.clock.after(ms, () => resolve()) })
 
@@ -92,7 +105,7 @@ function report($: $T, extra: Record<string, unknown> = {}): void {
   if (sessionId === undefined) return
   void call($, 'POST', '/session', {
     id: sessionId, name: label, status, effort, v: VERSION, attached: viewers.size > 0,
-    host: hostSession, startedAt: activityAt ?? startedAt, ...extra,
+    host: hostSession, startedAt: activityAt ?? startedAt, project, ...extra,
   })
 }
 
@@ -209,7 +222,95 @@ async function handle($: $T, event: DeviceEvent): Promise<void> {
   else if (event.type === 'select') {
     if (status === 'unread' || status === 'error') status = 'idle'
     $.ui.toast(`Creator Micro: key ${(event.slot ?? 0) + 1} → this session`, { timeoutMs: 2000 })
+  } else if (event.type === 'scan-project') {
+    projectWanted = true
+    void scanTranscript($)
+  } else if (event.type === 'agents') void listAgents($)
+}
+
+// Notes the Claude Projects thread this session works for, from its system
+// prompt, and tells the daemon when it changes.
+function noteProject($: $T, text: string): void {
+  const link = PROJECT_LINK.exec(text)
+  const named = PROJECT_NAME.exec(text)
+  const id = link?.[1] ?? named?.[2]
+  if (id === undefined) return
+  const same = project?.id === id
+  const linked = link !== null && link[1] === id && link[2]!.startsWith(`cmsg_${id.slice(5)}`) ? link[2] : undefined
+  const next = {
+    id,
+    thread: linked ?? (same ? project?.thread : undefined),
+    name: (named !== null && named[2] === id ? named[1] : undefined) ?? (same ? project?.name : undefined),
   }
+  if (same && next.thread === project?.thread && next.name === project?.name) return
+  project = next
+  report($)
+}
+
+const projectKnown = () => project?.thread !== undefined && project?.name !== undefined
+
+// The transcript keeps the system prompt the session was given as a prompt
+// snapshot near its start: read its first 4 MiB (when asked, then after each
+// turn, six times at most) until the project is known. Only the snapshot
+// itself counts, not a message that quotes one. Never awaited by a turn.
+async function scanTranscript($: $T): Promise<void> {
+  if (!projectWanted || projectKnown() || projectScans >= 6) return
+  projectScans++
+  try {
+    const path = (await $.session.info()).transcriptPath
+    if (path.length === 0) return
+    const text = await $.fs.read(path, { as: 'text', length: 4 * 1024 * 1024 })
+    for (const line of text.split('\n')) {
+      if (!line.includes(SNAPSHOT)) continue
+      let row: { type?: unknown; attachment?: { type?: unknown; systemPrompt?: unknown } }
+      try { row = JSON.parse(line) } catch { continue }
+      const a = row.attachment
+      if (row.type !== 'attachment' || a?.type !== 'prompt_snapshot') continue
+      noteProject($, typeof a.systemPrompt === 'string' ? a.systemPrompt : JSON.stringify(a.systemPrompt ?? a))
+      if (projectKnown()) return
+    }
+  } catch {
+    // no transcript yet, or not readable: try again after a turn
+  }
+}
+
+// Project chats (the projects' coordinators run in the cloud): the daemon
+// asks one session at a time to list the person's sessions with ListAgents,
+// which shows cloud sessions where Remote Control is connected, and lights
+// the coordinators it finds. A plugin's own tool call opens no permission
+// dialog. Up to three pages; whatever went wrong is reported.
+type ListedRow = { name?: string; id?: string; type?: string; status?: string }
+let listing = false
+async function listAgents($: $T): Promise<void> {
+  if (listing || sessionId === undefined) return
+  listing = true
+  const sections: { kind: string; rows: ListedRow[] }[] = []
+  let error: string | undefined
+  try {
+    let cursor: string | undefined
+    for (let page = 0; page < 3; page++) {
+      const pending = $.tool.call({ tool: 'ListAgents', ...(cursor === undefined ? {} : { cursor }) })
+      const r = await Promise.race([pending, wait($, 15_000).then(() => undefined)])
+      if (r === undefined) { error = 'no answer in 15 s'; break }
+      if (r.deny !== undefined) { error = `refused: ${r.deny.slice(0, 160)}`; break }
+      const res = r.result as { listing?: string; sections?: { kind?: string; rows?: ListedRow[] }[] } | undefined
+      for (const sec of res?.sections ?? []) {
+        sections.push({
+          kind: String(sec.kind ?? '?'),
+          rows: (sec.rows ?? []).slice(0, 200).map(x => ({ name: x.name, id: x.id, type: x.type, status: x.status })),
+        })
+      }
+      // A long listing's last line gives the cursor of the next page.
+      const last = (res?.listing ?? '').trim().split('\n').pop() ?? ''
+      cursor = /cursor\W+([A-Za-z0-9+/=_.:-]{6,})/i.exec(last)?.[1]
+      if (cursor === undefined) break
+    }
+  } catch (e) {
+    error = String(e).slice(0, 160)
+  } finally {
+    listing = false
+  }
+  void call($, 'POST', '/agents', error === undefined ? { id: sessionId, sections } : { id: sessionId, error })
 }
 
 // The session id changes on /clear and /resume; follow it.
@@ -341,6 +442,10 @@ export const register: Register = on => {
     // not a scheduled task or another session): clear an unseen "done" and
     // make this the dial's target.
     const kind = (e as { origin?: { kind?: string } }).origin?.kind ?? 'none'
+    if (kind === 'projects-relay' && !projectWanted) {
+      projectWanted = true
+      void scanTranscript($)
+    }
     if (e.isMeta !== true && !AUTOMATED.has(kind)) {
       if (status === 'unread' || status === 'error') status = 'idle'
       report($, { active: true, origin: kind })
@@ -386,6 +491,7 @@ export const register: Register = on => {
     if (e.agentId === undefined) {
       mainTurn = undefined
       setStatus($, e.reason === 'answer' ? 'unread' : e.reason === 'aborted' ? 'idle' : 'error')
+      void scanTranscript($)
     }
     return next(e)
   })

@@ -1,0 +1,74 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  daemon:
+    # Compiles the daemon as daemon/build.sh does on a Mac, then runs it
+    # without a device and talks to its socket: sessions, a project chat from
+    # a ListAgents listing, and the version check of `ensure`.
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Swift version
+        run: swiftc --version
+
+      - name: Build
+        run: sh daemon/build.sh
+
+      - name: Smoke test
+        run: |
+          set -eu
+          export CMICRO_DIR="$RUNNER_TEMP/cmicro"
+          mkdir -p "$CMICRO_DIR"
+          echo '[{"id": "chan_TEST1", "name": "Garden Plans"}]' > "$CMICRO_DIR/projects.json"
+          S="$CMICRO_DIR/cmicrod.sock"
+          post() { curl -sf --unix-socket "$S" -X POST "http://cmicrod$1" -H 'content-type: application/json' -d "$2"; echo; }
+          trap 'daemon/cmicrod stop || true; echo "--- log"; cat "$CMICRO_DIR/cmicrod.log" || true' EXIT
+
+          daemon/cmicrod ensure
+          post /session '{"id": "s1", "name": "one", "status": "working", "v": "1.3.0"}'
+          post /session '{"id": "s2", "name": "two", "status": "idle", "v": "1.3.0"}'
+          # A listing that shows the project's coordinator at work.
+          post /agents '{"id": "s1", "sections": [{"kind": "cloud", "rows": [
+            {"name": "Project coordinator (\"Garden Plans\")", "id": "session_x", "status": "running"},
+            {"name": "Some other thread", "id": "session_y", "status": "idle"}]}]}'
+          daemon/cmicrod status > state1.json
+          # Its turn ends: an answer to read.
+          post /agents '{"id": "s1", "sections": [{"kind": "cloud", "rows": [
+            {"name": "Project coordinator (\"Garden Plans\")", "id": "session_x", "status": "idle"}]}]}'
+          daemon/cmicrod status > state2.json
+          # A refused listing.
+          post /agents '{"id": "s2", "error": "refused: test"}'
+          daemon/cmicrod status > state3.json
+
+          python3 - <<'EOF'
+          import json
+          def load(p):
+              return json.load(open(p))
+          def chat(st):
+              return next((s for s in st["sessions"] if s["id"] == "chat:chan_TEST1"), None)
+          s1, s2, s3 = load("state1.json"), load("state2.json"), load("state3.json")
+          assert s1["daemon"] == "1.3.0", s1.get("daemon")
+          c = chat(s1)
+          assert c and c["status"] == "working" and c["slot"] is not None and c.get("projectChat"), c
+          assert not any("session_y" in s["id"] for s in s1["sessions"])
+          c = chat(s2)
+          assert c and c["status"] == "unread" and c["slot"] is not None, c
+          lister = next(s for s in s3["sessions"] if s["id"] == "s2")
+          assert lister["listing"]["cloud"] is False, lister
+          assert sorted(s["slot"] for s in s3["sessions"] if s["slot"] is not None) == [0, 1, 2], s3["sessions"]
+          print("smoke test passed")
+          EOF
+
+          # `ensure` keeps a daemon of this version running.
+          test "$(daemon/cmicrod ensure)" = running
