@@ -27,6 +27,8 @@ let socketPath = supportDir + "/cmicrod.sock"
 let logPath = supportDir + "/cmicrod.log"
 let lockPath = supportDir + "/cmicrod.lock"
 let configPath = supportDir + "/config.json"
+/// Goes with the mod's version; `ensure` replaces a running daemon of another.
+let daemonVersion = "1.3.0"
 
 struct Config {
   var dialInvert = false          // true: clockwise lowers effort
@@ -39,8 +41,9 @@ struct Config {
   var pushToTalkMode = "hold"     // "hold": held while the key is; "toggle": tapped on press and release
   var fnDictation = false         // holding Fn alone on the Mac keyboard also holds the push-to-talk shortcut
   /// The two models a short ⚡ press switches between: the label as the app's
-  /// model menu shows it, and the id for `/model` when the menu is not usable.
-  var models: [(label: String, id: String)] = [("Opus", "claude-opus-5-5"), ("Sonnet", "claude-sonnet-5-5")]
+  /// model menu shows it, and the id for `/model` when the menu is not usable
+  /// (an alias such as "opus" follows the newest model of its family).
+  var models: [(label: String, id: String)] = [("Opus", "opus"), ("Sonnet", "sonnet")]
   /// How the app labels its model picker and its fast mode switch (English, German).
   var pickerPrefixes = ["Model:", "Modell:"]
   var fastModeLabels = ["fast mode", "schnellmodus"]
@@ -53,6 +56,10 @@ struct Config {
   /// The joystick: device key name -> "left", "right" (previous / next agent
   /// key's session), "up", "down" (previous / next project) or "off".
   var joystick: [String: String] = joystickDefaults
+  /// A project chat (its coordinator, in the cloud) takes an agent key while
+  /// it works, waits for the person or has just answered, where a session on
+  /// this Mac can see it (see pollProjectChats).
+  var projectChats = true
 
   static func load() -> Config {
     var c = Config()
@@ -79,12 +86,19 @@ struct Config {
     if let v = o["openProjectThreads"] as? Bool { c.openProjectThreads = v }
     if let v = o["projectKey"] as? Bool { c.projectKey = v }
     if let v = o["joystick"] as? [String: String] { c.joystick.merge(v) { _, new in new } }
+    if let v = o["projectChats"] as? Bool { c.projectChats = v }
     return c
   }
 }
 
-/// The key names the firmware reports for the joystick's four directions.
+/// The key names the firmware reports for the joystick's four directions:
+/// not known yet (no flick has reached the daemon's log). The daemon logs an
+/// unmapped key once; map it with "joystick" in config.json.
 let joystickDefaults: [String: String] = [:]
+
+/// The keys the daemon itself knows; any other is logged once as unmapped.
+let knownKeys: Set<String> = ["AG00", "AG01", "AG02", "AG03", "AG04", "AG05", "ACT06", "ACT07", "ACT08",
+                              "ACT09", "ACT10", "ACT11", "ACT12", "ENC_CW", "ENC_CC"]
 
 let config = Config.load()
 
@@ -118,6 +132,7 @@ final class Device {
   private var rx: [UInt8: [UInt8]] = [:]
   private var nextId = 1000 + Int.random(in: 0..<1000)
   private(set) var ownIds = Set<Int>()
+  private var ownOrder: [Int] = []          // the same ids, oldest first
   private(set) var state: State = .absent
   private var writeFailing = false
 
@@ -174,6 +189,8 @@ final class Device {
     guard active == d else { return }
     active = nil
     rx.removeAll()
+    // Writes still queued were for this device: drop them.
+    lock.lock(); queued.removeAll(); writeTarget = nil; lock.unlock()
     state = .absent
     log("device removed")
     onDisconnect()
@@ -215,6 +232,7 @@ final class Device {
   private let writeQueue = DispatchQueue(label: "cmicrod.hid-write")
   private var queued: [(method: String, bytes: [UInt8])] = []
   private var draining = false
+  private var writeTarget: IOHIDDevice?     // the active device, for the write queue
   private let lock = NSLock()
 
   @discardableResult
@@ -222,10 +240,13 @@ final class Device {
     guard let d = active else { return false }
     let id = nextId
     nextId = nextId >= 999_999 ? 1000 : nextId + 1
+    // Remember the newest 256 ids, so a late answer to one is still ours.
     ownIds.insert(id)
-    if ownIds.count > 256 { ownIds.removeAll(); ownIds.insert(id) }
+    ownOrder.append(id)
+    if ownOrder.count > 256 { ownIds.remove(ownOrder.removeFirst()) }
     let bytes = Array(jsonString(["method": method, "params": params, "id": id]).utf8)
     lock.lock()
+    writeTarget = d
     if method == "v.oai.thstatus" || method == "v.oai.rgbcfg", let i = queued.firstIndex(where: { $0.method == method }) {
       queued[i] = (method, bytes)
     } else {
@@ -234,14 +255,16 @@ final class Device {
     let start = !draining
     draining = true
     lock.unlock()
-    if start { writeQueue.async { [weak self] in self?.drain(d) } }
+    if start { writeQueue.async { [weak self] in self?.drain() } }
     return true
   }
 
-  private func drain(_ d: IOHIDDevice) {
+  /// Writes the queue to the device active now (one plugged in while the
+  /// queue drained included), never to one that is gone.
+  private func drain() {
     while true {
       lock.lock()
-      guard !queued.isEmpty else { draining = false; lock.unlock(); return }
+      guard let d = writeTarget, !queued.isEmpty else { queued.removeAll(); draining = false; lock.unlock(); return }
       let (method, bytes) = queued.removeFirst()
       lock.unlock()
       var off = 0
@@ -259,6 +282,7 @@ final class Device {
       DispatchQueue.main.async { [weak self] in
         guard let self = self else { return }
         if let r = failed {
+          guard self.state == .connected else { return }   // the device left mid-write
           if !self.writeFailing { log(String(format: "write failed 0x%08X (%@); macOS refuses HID access while the Mac is locked, retrying", r, method)) }
           self.writeFailing = true
         } else if self.writeFailing {
@@ -583,6 +607,7 @@ let placeholderTitles: Set<String> = ["Local session (from a project)"]
 final class AppSessions {
   private let root = home + "/Library/Application Support/Claude/claude-code-sessions"
   private var mtimes: [String: Date] = [:]
+  private var localByPath: [String: String] = [:]
   private(set) var byCli: [String: AppSession] = [:]
 
   func scan() {
@@ -607,11 +632,16 @@ final class AppSessions {
         activity: Date(timeIntervalSince1970: ((o["lastActivityAt"] as? Double) ?? 0) / 1000),
         archived: o["isArchived"] as? Bool ?? false,
         projectChild: spawn?["projectThreadChild"] as? Bool ?? false)
+      localByPath[path] = local
       for key in ["cliSessionId", "lastAssistantCliSessionId"] {
         if let cli = o[key] as? String { byCli[cli] = rec }
       }
     }
-    for path in mtimes.keys where !seen.contains(path) { mtimes[path] = nil }
+    // A record the app deleted: forget what it said.
+    for path in mtimes.keys where !seen.contains(path) {
+      mtimes[path] = nil
+      if let local = localByPath.removeValue(forKey: path) { byCli = byCli.filter { $0.value.local != local } }
+    }
   }
 }
 
@@ -677,9 +707,22 @@ final class Session {
   var host: String?                    // the app's id, for claude:// links
   var projectChild = false             // runs on this Mac for a Claude Projects thread
   var project: ProjectRef?             // that thread, as the session's mod found it
+  var projectAsked = false             // the daemon asked its mod to look for the project
   var lastActivity = Date.distantPast  // start, turns, prompts, views: what "newest" means
   var lastViewed = Date.distantPast
+  /// A project chat (the project's coordinator in the cloud), not a session
+  /// on this Mac: id "chat:<project id>", status from ListAgents.
+  var coordinator = false
+  var chatStatus = ""                  // its status as ListAgents last said it
+  /// When this session last listed the person's sessions for the project
+  /// chats, and whether its listing showed any.
+  var listing: (at: Date, cloud: Bool)?
   init(id: String, name: String) { self.id = id; self.name = name }
+}
+
+/// Whether a session's mod is version `v` or newer.
+func modAtLeast(_ s: Session, _ v: String) -> Bool {
+  s.version.first?.isNumber == true && s.version.compare(v, options: .numeric) != .orderedAscending
 }
 
 final class Hub {
@@ -707,8 +750,10 @@ final class Hub {
   var demoUntil = Date.distantPast
   let startedAt = Date()
   let projects = KnownProjects()
-  var currentProject: String?          // the project the device opened last
+  var currentProject: (id: String, at: Date)?   // the project the device opened last
   var deviceInfo: [String: Any] = [:]
+  var unmappedKeys = Set<String>()     // keys logged once as unknown
+  var seenListing = Set<String>()      // ListAgents sections and statuses logged once
 
   init() {
     device.onConnect = { [unowned self] in
@@ -738,6 +783,7 @@ final class Hub {
       self.device.send("device.status", NSNull())
       self.render(force: true)
     }
+    Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [unowned self] _ in self.pollProjectChats() }
   }
 
   // MARK: device messages
@@ -777,6 +823,9 @@ final class Hub {
   func key(_ k: String, _ act: Int) {
     if !(k.hasPrefix("ENC_C") && act == 2) { log("key \(k) act \(act)") }
     else if Date().timeIntervalSince(lastTickLog) > 2 { lastTickLog = Date(); log("dial \(k)") }
+    if !k.isEmpty, !knownKeys.contains(k), !k.hasPrefix("ENC"), config.joystick[k] == nil, unmappedKeys.insert(k).inserted {
+      log("unmapped key \(k): a joystick direction? Map it in config.json: \"joystick\": {\"\(k)\": \"left\"}")
+    }
     if k == "ACT10" || k == "ACT11" { ptt.key(k, act); return }
     // ⚡ short: the app's own model picker (config.models), else /model.
     // ⚡ held 0.6 s or more: the app's fast mode switch, as on the Codex Micro.
@@ -914,11 +963,16 @@ final class Hub {
   /// target and the app shows it (a project thread's session: its thread).
   func selectSlot(_ slot: Int) {
     guard let s = sessions.values.first(where: { $0.slot == slot }) else { return }
+    // A project chat's key opens the project; the dial and ✓ / ✕ stay where they were.
+    if s.coordinator, let p = s.project {
+      openProject(p.id)
+      return
+    }
     selectedId = s.id
     s.lastActive = Date()
     s.lastViewed = Date()
     if s.projectChild, config.openProjectThreads, let p = s.project, let t = p.thread {
-      currentProject = p.id
+      currentProject = (p.id, Date())
       openLink("claude://claude.ai/code/project/\(p.id)?thread=\(t)")
     } else if let h = s.host {
       openInApp(h)
@@ -929,28 +983,42 @@ final class Hub {
   }
 
   /// Joystick left / right: the session on the previous / next lit agent key.
+  /// Flicks within 10 s go on from the key the last one chose (a project
+  /// chat's key does not change the shown session).
+  var lastStep: (slot: Int, at: Date)?
   func stepSession(_ d: Int) {
     let lit = sessions.values.compactMap { $0.slot }.sorted()
     guard !lit.isEmpty else { flashNoTarget(); return }
-    let shown = target()?.slot
-    let i = shown.flatMap { lit.firstIndex(of: $0) }
+    let recent = lastStep.flatMap { Date().timeIntervalSince($0.at) < 10 ? $0.slot : nil }
+    let from = recent ?? target()?.slot
+    let i = from.flatMap { lit.firstIndex(of: $0) }
     let next = i.map { (($0 + d) % lit.count + lit.count) % lit.count } ?? (d > 0 ? 0 : lit.count - 1)
+    lastStep = (lit[next], Date())
     selectSlot(lit[next])
   }
 
-  /// The project the device acts on: the one it opened last, else that of
-  /// the session the app shows, else that of the newest project thread.
+  /// The project the device acts on: the one it opened last or that of the
+  /// project thread the app shows, whichever came later; else that of the
+  /// newest project thread, else the first known project.
   func currentProjectId() -> String? {
-    if let c = currentProject { return c }
-    if let p = target()?.project { return p.id }
-    let newest = sessions.values.filter { $0.project != nil }.max { activity($0) < activity($1) }
+    var shown: (id: String, at: Date)?
+    if let t = target(), let p = t.project { shown = (p.id, max(t.lastViewed, t.lastActive)) }
+    if let c = currentProject, let v = shown { return v.at > c.at ? v.id : c.id }
+    if let c = currentProject ?? shown { return c.id }
+    let newest = sessions.values.filter { $0.project != nil && !$0.coordinator }.max { activity($0) < activity($1) }
     return newest?.project?.id ?? projects.ordered().first?.id
   }
 
+  /// Opens the project's chat in the Claude app; its answer counts as seen.
   func openProject(_ id: String) {
-    currentProject = id
+    currentProject = (id, Date())
     log("open project \(id) (\(projects.byId[id] ?? "?"))")
     openLink("claude://claude.ai/code/project/\(id)")
+    if let c = sessions["chat:" + id], c.status == "unread" {
+      c.status = "idle"
+      assignSlots()
+      render()
+    }
   }
 
   /// Joystick up / down: the previous / next project, in name order.
@@ -1026,7 +1094,8 @@ final class Hub {
       for s in sessions.values { if let slot = s.slot { keys[slot] = light(for: shown(s), selected: s.id == target?.id) } }
       if sessions.values.contains(where: { shown($0) == "awaiting" }) {
         ambient = Light(c: 0xFF6D00, b: 0.8, e: 6, s: 0.6)
-      } else if sessions.values.contains(where: { $0.status == "working" || $0.status == "awaiting" }) {
+      } else if sessions.values.contains(where: { !$0.coordinator && ($0.status == "working" || $0.status == "awaiting") }) {
+        // A project chat at work shows on its key only: it works often.
         ambient = Light(c: 0x304FFE, b: 0.6, e: 2, s: 0.4)
       }
     }
@@ -1075,14 +1144,22 @@ final class Hub {
         // The thread in Claude Projects says what needs the person; its
         // session finishing a turn on this Mac is not news to light green.
         if s.status == "unread" { s.status = "idle" }
+        // Its mod reads the project from the transcript once asked (mod 1.3.0).
+        if s.project == nil, !s.projectAsked, modAtLeast(s, "1.3.0") {
+          s.projectAsked = true
+          push(s, ["type": "scan-project"])
+        }
       }
     }
     // Waiting and working sessions first, then the newest of the rest; an idle
-    // project thread's session only after every other idle session.
-    func busy(_ s: Session) -> Int { s.status == "awaiting" ? 2 : s.status == "working" ? 1 : 0 }
+    // project thread's session only after every other idle session. A project
+    // chat only while it works, waits or has an answer to read, and only
+    // waiting ranks it ahead of idle sessions (it works often).
+    func busy(_ s: Session) -> Int { s.status == "awaiting" ? 2 : s.status == "working" && !s.coordinator ? 1 : 0 }
     func own(_ s: Session) -> Int { s.projectChild && busy(s) == 0 ? 0 : 1 }
     let ranked = sessions.values
       .filter { app.byCli[$0.id]?.archived != true }
+      .filter { !$0.coordinator || $0.status != "idle" }
       .sorted { (busy($0), own($0), activity($0)) > (busy($1), own($1), activity($1)) }
     let keep = Set(ranked.prefix(6).map { $0.id })
     for s in sessions.values where s.slot != nil && !keep.contains(s.id) { s.slot = nil }
@@ -1184,18 +1261,22 @@ final class Hub {
 
   func remove(_ id: String) {
     guard let s = sessions.removeValue(forKey: id) else { return }
-    log("session \(id.prefix(8)) ended")
+    log(s.coordinator ? "project chat \(s.name) no longer listed" : "session \(id.prefix(8)) ended")
     if let w = s.waiter { w.respond(["events": [], "ended": true]) }
     s.waiterTimer?.cancel()
     if selectedId == id { selectedId = nil }
     for (c, v) in viewers where v.sid == id { viewers[c] = nil }
-    if sessions.isEmpty { emptySince = Date() }
+    // Without a session on this Mac nothing lists the project chats any more.
+    if !sessions.values.contains(where: { !$0.coordinator }) {
+      sessions = sessions.filter { !$0.value.coordinator }
+      if emptySince == nil { emptySince = Date() }
+    }
     assignSlots()
     render()
   }
 
   func push(_ s: Session, _ event: [String: Any]) {
-    log("-> \(s.id.prefix(8)): \(jsonString(event))")
+    if event["type"] as? String != "agents" { log("-> \(s.id.prefix(8)): \(jsonString(event))") }
     s.events.append(event)
     if s.events.count > 50 { s.events.removeFirst(s.events.count - 50) }
     flush(s)
@@ -1211,9 +1292,15 @@ final class Hub {
 
   func tick() {
     let now = Date()
-    for s in sessions.values where s.waiter == nil && now.timeIntervalSince(s.lastSeen) > config.sessionTimeout {
+    for s in sessions.values where !s.coordinator && s.waiter == nil && now.timeIntervalSince(s.lastSeen) > config.sessionTimeout {
       log("session \(s.id.prefix(8)) timed out")
       remove(s.id)
+    }
+    // Project chats: gone from the listings for 2.5 min, or an answer
+    // nobody opened for 30 min (read elsewhere, as likely as not).
+    for s in sessions.values where s.coordinator {
+      if now.timeIntervalSince(s.lastSeen) > 150 { remove(s.id) }
+      else if s.status == "unread", now.timeIntervalSince(s.lastActivity) > 1800 { s.status = "idle"; assignSlots(); render() }
     }
     if let since = emptySince, now.timeIntervalSince(since) > config.idleExitMinutes * 60 {
       log("no sessions for \(Int(config.idleExitMinutes)) min; exiting")
@@ -1223,26 +1310,144 @@ final class Hub {
     }
   }
 
+  // MARK: project chats
+
+  /// A project chat is its project's coordinator, a cloud session: nothing on
+  /// this Mac reports it. ListAgents, called by a session's mod, lists the
+  /// person's other sessions, cloud ones too where Remote Control is connected
+  /// (a project thread's session on this Mac has it). Every 30 s one session
+  /// lists them (one whose listing showed cloud sessions before, else a project
+  /// thread's, else the newest); one whose listing showed none is asked again
+  /// after 10 min at the earliest. Without such a session nothing changes.
+  func pollProjectChats() {
+    guard config.projectChats else { return }
+    let now = Date()
+    func ready(_ s: Session) -> Bool {
+      guard !s.coordinator, s.waiter != nil, modAtLeast(s, "1.3.0") else { return false }
+      guard let l = s.listing else { return true }
+      return l.cloud || now.timeIntervalSince(l.at) > 600
+    }
+    func rank(_ s: Session) -> (Int, Int, Date) { (s.listing?.cloud == true ? 1 : 0, s.projectChild ? 1 : 0, activity(s)) }
+    guard let s = sessions.values.filter(ready).max(by: { rank($0) < rank($1) }) else { return }
+    s.listing = (now, s.listing?.cloud ?? false)
+    push(s, ["type": "agents"])
+  }
+
+  /// letters and digits only, lower case: "Garden Plans" -> "gardenplans"
+  func squash(_ t: String) -> String { String(t.lowercased().filter { $0.isLetter || $0.isNumber }) }
+
+  /// The known project whose coordinator a listed session is, from its name
+  /// (as the app titles it: `Project coordinator ("Garden Plans")`).
+  func chatProject(_ name: String) -> String? {
+    let n = squash(name)
+    guard n.contains("coordinator") else { return nil }
+    let hits = projects.byId.filter { !squash($0.value).isEmpty && n.contains(squash($0.value)) }
+    return hits.max { squash($0.value).count < squash($1.value).count }?.key
+  }
+
+  /// working / awaiting / idle from the status a listing shows; the words are
+  /// a guess until a listing on the Mac shows them (each is logged once).
+  func chatStatus(_ raw: String) -> String {
+    let r = raw.lowercased()
+    if ["requires", "action", "block", "wait", "input", "permission", "needs"].contains(where: { r.contains($0) }) { return "awaiting" }
+    if ["run", "work", "busy", "active", "think"].contains(where: { r.contains($0) }) { return "working" }
+    return "idle"
+  }
+
+  /// What a session's ListAgents call showed: {id, sections: [{kind, rows:
+  /// [{name, id, type, status}]}]} or {id, error}.
+  func noteAgents(_ b: [String: Any]) {
+    guard let sid = b["id"] as? String, let lister = sessions[sid] else { return }
+    let now = Date()
+    if let err = b["error"] as? String {
+      lister.listing = (now, false)
+      log("project chats: \(sid.prefix(8)) could not list sessions: \(err)")
+      return
+    }
+    var cloud = false
+    var chats: [String: String] = [:]   // project id -> status as listed
+    for sec in b["sections"] as? [[String: Any]] ?? [] {
+      let kind = sec["kind"] as? String ?? "?"
+      let rows = sec["rows"] as? [[String: Any]] ?? []
+      if seenListing.insert("kind:" + kind).inserted {
+        let sample = rows.prefix(3).map { $0["name"] as? String ?? "?" }.joined(separator: " | ")
+        log("project chats: listing section '\(kind)', \(rows.count) rows, e.g. \(sample)")
+      }
+      let k = kind.lowercased()
+      if k.contains("cloud") || k.contains("remote") { cloud = true }
+      for r in rows {
+        let raw = r["status"] as? String ?? ""
+        if seenListing.insert("status:\(kind):\(raw)").inserted { log("project chats: status '\(raw)' in '\(kind)'") }
+        guard let pid = chatProject(r["name"] as? String ?? "") else { continue }
+        cloud = true
+        chats[pid] = raw
+      }
+    }
+    if lister.listing?.cloud != cloud { log("project chats: \(sid.prefix(8)) \(cloud ? "sees" : "does not see") cloud sessions") }
+    lister.listing = (now, cloud)
+    for (pid, raw) in chats { noteChat(pid, raw, now) }
+    assignSlots()
+    render()
+  }
+
+  /// A project chat that works or waits shows so on a key; one whose turn
+  /// ended has an answer to read (green) until its key or the projects key
+  /// opens it.
+  func noteChat(_ pid: String, _ raw: String, _ now: Date) {
+    let id = "chat:" + pid
+    let name = projects.byId[pid] ?? pid
+    let s: Session
+    if let old = sessions[id] {
+      s = old
+    } else {
+      s = Session(id: id, name: "\(name) (project chat)")
+      s.coordinator = true
+      s.version = "chat"
+      s.project = ProjectRef(id: pid, thread: nil, name: name)
+      sessions[id] = s
+    }
+    s.lastSeen = now
+    let listed = chatStatus(raw)
+    let was = s.status
+    let next = listed == "idle" && (was == "working" || was == "awaiting" || was == "unread") ? "unread" : listed
+    if raw != s.chatStatus || next != was { log("project chat \(name): '\(raw)' \(was) -> \(next)") }
+    s.chatStatus = raw
+    guard next != was else { return }
+    s.status = next
+    if next != "idle" { s.lastActivity = now }
+    s.awaitingSince = next == "awaiting" ? now : nil
+  }
+
   func stateJSON() -> [String: Any] {
     [
       "device": device.state.rawValue,
       "deviceStatus": deviceInfo,
+      "daemon": daemonVersion,
       "selected": nn(selectedId),
-      "currentProject": nn(currentProject),
+      "currentProject": nn(currentProject?.id),
       "projects": projects.ordered().map { ["id": $0.id, "name": $0.name] },
       "joystick": config.joystick,
       "target": nn(target()?.id),
-      "sessions": sessions.values.sorted { ($0.slot ?? 9) < ($1.slot ?? 9) }.map {
-        ["id": $0.id, "name": $0.name, "status": $0.status, "effort": nn($0.effort),
-         "slot": nn($0.slot), "secondsSinceSeen": Int(Date().timeIntervalSince($0.lastSeen)),
-         "polling": $0.waiter != nil, "v": $0.version, "host": nn($0.host),
-         "activityAgo": activity($0) == .distantPast ? -1 : Int(Date().timeIntervalSince(activity($0))),
-         "archived": app.byCli[$0.id]?.archived ?? false,
-         "projectChild": $0.projectChild,
-         "project": nn($0.project.map { ["id": $0.id, "thread": nn($0.thread), "name": nn($0.name)] as [String: Any] }),
-         "viewedAgo": $0.lastViewed == .distantPast ? -1 : Int(Date().timeIntervalSince($0.lastViewed))] as [String: Any]
-      },
+      "sessions": sessions.values.sorted { ($0.slot ?? 9) < ($1.slot ?? 9) }.map(sessionJSON),
     ]
+  }
+
+  func sessionJSON(_ s: Session) -> [String: Any] {
+    let now = Date()
+    var d: [String: Any] = [
+      "id": s.id, "name": s.name, "status": s.status, "effort": nn(s.effort),
+      "slot": nn(s.slot), "secondsSinceSeen": Int(now.timeIntervalSince(s.lastSeen)),
+      "polling": s.waiter != nil, "v": s.version, "host": nn(s.host),
+      "archived": app.byCli[s.id]?.archived ?? false,
+      "projectChild": s.projectChild,
+    ]
+    let act = activity(s)
+    d["activityAgo"] = act == .distantPast ? -1 : Int(now.timeIntervalSince(act))
+    d["viewedAgo"] = s.lastViewed == .distantPast ? -1 : Int(now.timeIntervalSince(s.lastViewed))
+    if let p = s.project { d["project"] = ["id": p.id, "thread": nn(p.thread), "name": nn(p.name)] as [String: Any] }
+    if s.coordinator { d["projectChat"] = true; d["chatStatus"] = s.chatStatus }
+    if let l = s.listing { d["listing"] = ["secondsAgo": Int(now.timeIntervalSince(l.at)), "cloud": l.cloud] as [String: Any] }
+    return d
   }
 
   // MARK: HTTP routes
@@ -1256,6 +1461,9 @@ final class Hub {
       else { conn.respond(["ok": false], status: 400) }
     case ("POST", "/session/end"):
       if let id = req.json["id"] as? String { remove(id) }
+      conn.respond(["ok": true])
+    case ("POST", "/agents"):
+      noteAgents(req.json)
       conn.respond(["ok": true])
     case ("GET", "/decision"):
       guard let id = req.query["id"], let s = sessions[id] else { conn.respond(["decision": NSNull()]); return }
@@ -1466,9 +1674,18 @@ func request(_ method: String, _ path: String, body: String? = nil, timeout: Int
 
 func ensure() -> Int32 {
   if let st = request("GET", "/state") {
-    // A daemon started from a context without HID access never gets it:
-    // replace it with one started from here.
-    guard st.contains("\"device\":\"permission_required\"") else { print("running"); return 0 }
+    // A daemon started from a context without HID access never gets it, and
+    // an older one (the plugin was updated) lacks what newer mods ask for:
+    // replace it with one started from here. Never a newer one, or sessions
+    // still on the old mod and those on the new would take turns replacing it.
+    let denied = st.contains("\"device\":\"permission_required\"")
+    var running = ""
+    if let r = st.range(of: "\"daemon\":\""), let end = st[r.upperBound...].firstIndex(of: "\"") {
+      running = String(st[r.upperBound..<end])
+    }
+    let older = running.isEmpty || running.compare(daemonVersion, options: .numeric) == .orderedAscending
+    guard denied || older else { print("running"); return 0 }
+    if older { print("replacing daemon \(running.isEmpty ? "before 1.3.0" : running) with \(daemonVersion)") }
     _ = request("POST", "/stop")
     usleep(500_000)
   }

@@ -20,8 +20,8 @@ send, switch models and dictate.
 | ↵ (row 4, right) | Send what is in the prompt box. |
 | ⚡ (row 3, left) | Short press: switch the session between two models (Opus ↔ Sonnet by default). Hold for 0.6 s: fast mode on or off. Both click the Claude app's own model picker while Claude is in front; elsewhere a short press runs `/model` and a long press does nothing. |
 | Wide mic key (row 4, left) | Push to talk: holds your Claude dictation shortcut while held (off until configured). |
-| Projects key (row 3, right) | Opens the current Claude Projects project in the app: the one the device opened last, else that of the session the app shows, else the newest project thread's. |
-| Joystick | Left / right: the session on the previous / next lit agent key, as if you pressed it. Up / down: the previous / next Claude Projects project, in name order. |
+| Projects key (row 3, right) | Opens the current Claude Projects project (its project chat) in the app: the one the device opened last or that of the project thread the app shows, whichever came later; else the newest project thread's. |
+| Joystick | Left / right: the session on the previous / next lit agent key, as if you pressed it. Up / down: the previous / next Claude Projects project, in name order. The firmware's names for the four directions are not known yet: map them in the configuration (see `joystick`). |
 | Fn on the Mac keyboard (optional) | Hold Fn alone to dictate, the same way. |
 
 The dial and command keys act on the session the Claude app shows. If the app
@@ -40,6 +40,26 @@ other session. Such a session is treated a little differently:
 - While idle it gets a key only after all your other idle sessions.
 - Pressing its key opens the thread in the Claude app. The dial, ✓ and ✕
   then act on that session, so ✓ / ✕ answer its permission question.
+- Its plugin reads the project from the session's transcript (the system
+  prompt the app gave it) once the daemon or a message from the project says
+  it is a project thread's session; other sessions never read it.
+
+### Project chats (experimental)
+
+A project's chat runs in the cloud, so nothing on the Mac reports it. Where a
+session on the Mac can see your cloud sessions (Claude Code's ListAgents tool
+lists them while Remote Control is connected, as it is in a project thread's
+session), the daemon has one session list them every 30 s and gives a project
+chat a key of its own while it works (blue), waits for you (orange; the ring
+too) or has just answered (green, for 30 minutes or until you open it).
+Pressing that key, or the projects key for that project, opens the project
+chat; the dial and ✓ / ✕ stay with the session they were on. A working project
+chat never takes a key from a session that is waiting or working.
+
+Whether ListAgents shows the project chats, and with which status words, has
+not been checked on a Mac yet: the daemon log says what the listing showed
+("project chats: …"). Without such a session nothing changes. `projectChats`
+turns it off.
 
 The daemon remembers each project such a session worked for in
 `~/Library/Application Support/CreatorMicro/projects.json`
@@ -88,7 +108,8 @@ In the desktop app: click + next to the prompt box, then Plugins, Add
 marketplace with `ronert/creator-micro-claude-code`, then Add plugin.
 
 The plugin starts its daemon on demand; sessions that were open before the
-install need `/reload-plugins` once.
+install need `/reload-plugins` once. A session on a newer version of the plugin
+replaces a running daemon of an older one.
 
 ### Permissions
 
@@ -111,8 +132,8 @@ starts it again with the new permissions. The log is
 claude plugin update creator-micro@creator-micro-claude-code
 ```
 
-Then `/reload-plugins` in open sessions (or restart them) and stop the daemon;
-the next session builds and starts the new one.
+Then `/reload-plugins` in open sessions (or restart them). The first session on
+the new version builds the new daemon and replaces the old one.
 
 ## Configuration
 
@@ -124,7 +145,7 @@ daemon reads it when it starts, so stop it after a change (see below).
   "pushToTalk": "cmd+d",
   "fnDictation": true,
   "models": [
-    { "label": "Opus", "id": "claude-opus-5-5" },
+    { "label": "Opus", "id": "opus" },
     { "label": "Fable", "id": "claude-fable-5-2" }
   ]
 }
@@ -135,7 +156,7 @@ daemon reads it when it starts, so stop it after a change (see below).
 | `pushToTalk` | `"off"` | The shortcut the wide mic key holds: set it to your Claude dictation shortcut (Claude → Settings), e.g. `"cmd+d"`. Modifiers `cmd`, `ctrl`, `opt`, `shift`, `fn` plus a letter, `space` or `f5`–`f19`. Sent only while Claude is the frontmost app. |
 | `pushToTalkMode` | `"hold"` | `"toggle"` taps the shortcut on press and on release instead. |
 | `fnDictation` | `false` | Holding Fn alone also holds the shortcut. Set the globe key to "Do Nothing" in System Settings → Keyboard first. |
-| `models` | Opus, Sonnet | The two models a short ⚡ press switches between: `label` as the app's model menu shows it, `id` for `/model` when the menu is not usable. |
+| `models` | Opus, Sonnet | The two models a short ⚡ press switches between: `label` as the app's model menu shows it, `id` for `/model` when the menu is not usable. An alias such as `"opus"` or `"sonnet"` follows the newest model of its family; a full id such as `"claude-opus-5-5"` stays on that model. |
 | `pickerPrefixes`, `fastModeLabels` | English and German | How the app labels its model picker and fast mode switch, for other UI languages. |
 | `dialInvert` | `false` | Turning right lowers effort. |
 | `brightness` | `1` | Scales every light (0.05–1). |
@@ -143,7 +164,8 @@ daemon reads it when it starts, so stop it after a change (see below).
 | `idleExitMinutes` | `20` | The daemon exits this long after the last session ended. |
 | `openProjectThreads` | `true` | The key of a Claude Projects thread's session opens the thread; `false` opens the app's local view of the session instead. |
 | `projectKey` | `true` | ACT09 is the projects key; `false` hands it to the session like the other command keys (see Remapping keys). |
-| `joystick` | the four directions | Which device key name does what: `"left"`, `"right"`, `"up"`, `"down"` or `"off"`, e.g. `{"JOY_UP": "off"}`. |
+| `joystick` | none | Which device key name does what: `"left"`, `"right"`, `"up"`, `"down"` or `"off"`, e.g. `{"JOY_UP": "up"}`. The daemon logs a key it does not know once ("unmapped key …"): flick each direction and read the names there. |
+| `projectChats` | `true` | Project chats on the agent keys (see Project chats); `false` turns it off. |
 
 ### Remapping keys
 
@@ -169,7 +191,8 @@ update replaces the file, so keep your changes in a fork.
   never runs twice), and the actions behind ↵ and push to talk.
 - The daemon reads the Claude app's session records
   (`~/Library/Application Support/Claude/claude-code-sessions`, read only) for
-  titles, the activity the sidebar sorts by and archived sessions. It opens a
+  titles, the activity the sidebar sorts by, archived sessions and which
+  sessions run for a Claude Projects thread. It opens a
   session with its `claude://` link and clicks the model picker for ⚡ while
   Claude is the frontmost app, putting the pointer back afterwards.
 
